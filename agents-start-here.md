@@ -121,6 +121,7 @@ How Octopus Server configures NServiceBus (verified in `~/Dev/OctopusDeploy/sour
 - **Stage 1 results:** in `benchmarks-stage1.md`, covering peek delays of 1 s and 100 ms, backlog 0 and 10, small and large messages, parallelism 1.
 - **RabbitOutbox, first result** (small, parallelism 1, backlog 0, 5 s, Debug build): 875 processed, 175.0 msg/s.
 - **RabbitWithoutOutbox, first result** (small, parallelism 1, backlog 0, 5 s, Debug build): 2,004 processed, 400.8 msg/s, 0 duplicates skipped.
+- **Stage 2 results:** in `benchmarks-stage-2.md`: SqlAtomic vs RabbitOutbox vs RabbitWithoutOutbox, small/medium/large, parallelism 1, backlog 10, 15 s, Release build. The user scrapped a backlog-0 pass because the SQL peek delay dominated it; use a backlog when comparing transports. Small msg/s: SqlAtomic 428.6, RabbitOutbox 191.3, RabbitWithoutOutbox 497.5. Run matrices from a background script with Monitor so the user sees each result as it lands.
 - **Possible next steps** (not yet requested by the user):
   - repeat runs in a Release build, with a warm-up
   - higher parallelism, for example Octopus's 2 × cores
