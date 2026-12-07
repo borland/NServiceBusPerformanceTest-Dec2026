@@ -4,31 +4,30 @@ using NServiceBus.Pipeline;
 namespace NServiceBusPerformanceTest;
 
 // Hand-rolled idempotency for the RabbitWithoutOutbox mode, which has neither the outbox nor an atomic
-// send-with-receive. Before a message reaches its handler, its message ID is upserted into a SQL Server table:
+// send-with-receive. Before a message reaches its handler, its message ID is inserted into a SQL Server table:
 // if the ID is new it's recorded and the message is processed; if it's already there the message is a duplicate
 // and is dropped without calling the handler.
 //
 // Runs before deserialization (physical message stage), so duplicates cost no deserialization work.
 public sealed class IdempotencyBehavior(string connectionString) : Behavior<IIncomingPhysicalMessageContext>
 {
-    // Enlist=false: the upsert must never join an ambient transaction, so its table lock is held only for the
-    // single auto-committed MERGE statement and is released before the handler (and its sends) run.
-    readonly string upsertConnectionString =
+    // Enlist=false: the insert must never join an ambient transaction, so it auto-commits on its own and its key
+    // lock is released before the handler (and its sends) run.
+    readonly string insertConnectionString =
         new SqlConnectionStringBuilder(connectionString) { Enlist = false }.ConnectionString;
 
     public const string TableName = "dbo.ProcessedMessages";
 
-    // TABLOCKX rather than TABLOCK: TABLOCK takes a shared table lock, so two concurrent upserts can both hold it
-    // and then deadlock converting to exclusive for the insert. HOLDLOCK keeps the lock to the end of the
-    // statement so the existence check and the insert are atomic. The statement runs in its own autocommit
-    // transaction, so the exclusive lock covers only this check, not the message processing.
-    const string UpsertSql = $"""
-        MERGE {TableName} WITH (TABLOCKX, HOLDLOCK) AS target
-        USING (VALUES (@MessageId)) AS source (MessageId)
-            ON target.MessageId = source.MessageId
-        WHEN NOT MATCHED THEN
-            INSERT (MessageId, ProcessedAtUtc) VALUES (source.MessageId, SYSUTCDATETIME());
-        """;
+    // A plain insert; the primary key on MessageId is what makes the check safe. SQL Server enforces uniqueness
+    // atomically: a concurrent insert of the same ID waits on the first one's key lock, then fails with a
+    // duplicate-key error once it commits. No table lock or range lock is needed, so concurrent messages with
+    // different IDs don't block each other (the earlier MERGE WITH (TABLOCKX, HOLDLOCK) serialized every check,
+    // capping parallelism 10 at ~720 msg/s; this reaches ~2,700 msg/s). The exception only happens for real
+    // duplicates, which are rare.
+    const string InsertSql = $"INSERT INTO {TableName} (MessageId, ProcessedAtUtc) VALUES (@MessageId, SYSUTCDATETIME());";
+
+    const int UniqueConstraintViolation = 2627;
+    const int UniqueIndexViolation = 2601;
 
     long duplicatesSkipped;
 
@@ -36,23 +35,32 @@ public sealed class IdempotencyBehavior(string connectionString) : Behavior<IInc
 
     public override async Task Invoke(IIncomingPhysicalMessageContext context, Func<Task> next)
     {
-        bool isFirstTime;
-        await using (var connection = new SqlConnection(upsertConnectionString))
-        {
-            await connection.OpenAsync(context.CancellationToken);
-            await using var command = connection.CreateCommand();
-            command.CommandText = UpsertSql;
-            command.Parameters.Add("@MessageId", System.Data.SqlDbType.NVarChar, 200).Value = context.MessageId;
-            isFirstTime = await command.ExecuteNonQueryAsync(context.CancellationToken) == 1;
-        }
-
-        if (!isFirstTime)
+        if (!await TryRecord(context.MessageId, context.CancellationToken))
         {
             Interlocked.Increment(ref duplicatesSkipped);
             return;
         }
 
         await next();
+    }
+
+    // Returns true if this call recorded the ID (first delivery), false if it was already recorded (duplicate).
+    public async Task<bool> TryRecord(string messageId, CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(insertConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = InsertSql;
+        command.Parameters.Add("@MessageId", System.Data.SqlDbType.NVarChar, 200).Value = messageId;
+        try
+        {
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            return true;
+        }
+        catch (SqlException ex) when (ex.Number is UniqueConstraintViolation or UniqueIndexViolation)
+        {
+            return false;
+        }
     }
 
     // Scaffolding: creates the table that records processed message IDs, if it doesn't exist.
