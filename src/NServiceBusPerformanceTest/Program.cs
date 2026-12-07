@@ -27,7 +27,7 @@ var messageSize = JsonSerializer.SerializeToUtf8Bytes(benchmark.Message, benchma
 
 var endpointConfiguration = new EndpointConfiguration("NServiceBusPerformanceTest");
 endpointConfiguration.UseSerialization<SystemJsonSerializer>();
-endpointConfiguration.UseTransport(TransportConfiguration.Create(options));
+var idempotency = TransportConfiguration.Apply(endpointConfiguration, options);
 endpointConfiguration.EnableInstallers();
 endpointConfiguration.LimitMessageProcessingConcurrencyTo(options.Parallelism);
 
@@ -37,9 +37,14 @@ builder.Services.AddSingleton(benchmark);
 builder.Services.AddNServiceBusEndpoint(endpointConfiguration);
 using var host = builder.Build();
 
-if (options.Transport == TransportKind.SqlServer)
+if (options.NeedsSqlServer)
 {
     await SqlServerDatabase.EnsureExists(options.ConnectionString!);
+}
+
+if (idempotency is not null)
+{
+    await IdempotencyBehavior.EnsureTableExists(options.ConnectionString!);
 }
 
 await host.StartAsync();
@@ -66,6 +71,11 @@ try
     Console.WriteLine($"Messages processed: {processed:N0}");
     Console.WriteLine($"Duration:           {options.Duration.TotalSeconds:N0}s");
     Console.WriteLine($"Messages/second:    {processed / options.Duration.TotalSeconds:N1}");
+    if (idempotency is not null)
+    {
+        Console.WriteLine($"Duplicates skipped: {idempotency.DuplicatesSkipped:N0}");
+    }
+
     if (benchmark.StaleDropped > 0)
     {
         Console.WriteLine($"Dropped {benchmark.StaleDropped:N0} message(s) left over from earlier runs");

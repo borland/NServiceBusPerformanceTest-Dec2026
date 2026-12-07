@@ -1,27 +1,63 @@
+using Microsoft.Data.SqlClient;
 using NServiceBus.Transport;
 
 namespace NServiceBusPerformanceTest;
 
 public static class TransportConfiguration
 {
-    public static TransportDefinition Create(Options options)
+    // Returns the idempotency behavior when the mode uses one (RabbitWithoutOutbox only), so the caller can create
+    // its table and report on it.
+    public static IdempotencyBehavior? Apply(EndpointConfiguration endpointConfiguration, Options options)
     {
         TransportDefinition transport = options.Transport switch
         {
-            TransportKind.SqlServer => new SqlServerTransport(options.ConnectionString!)
+            TransportKind.SqlAtomic => new SqlServerTransport(options.ConnectionString!)
             {
                 // Matches Octopus Server (EndpointConfigurationExtensionMethods.ConfigureQueuePeeker): the default
                 // 1s delay before re-polling an empty queue leaves the endpoint idle between sequential messages.
                 QueuePeeker = { Delay = TimeSpan.FromMilliseconds(100) },
+                // Set explicitly so results don't depend on the transport's default (TransactionScope, which isn't
+                // supported on macOS/Linux).
+                TransportTransactionMode = TransportTransactionMode.SendsAtomicWithReceive,
+            },
+            TransportKind.RabbitOutbox or TransportKind.RabbitWithoutOutbox => new RabbitMQTransport(
+                RoutingTopology.Conventional(QueueType.Quorum),
+                options.RabbitMqConnectionString)
+            {
+                // ReceiveOnly is the highest mode RabbitMQ supports. RabbitOutbox gets exactly-once processing from
+                // the outbox; RabbitWithoutOutbox gets it from IdempotencyBehavior.
+                TransportTransactionMode = TransportTransactionMode.ReceiveOnly,
             },
             // The learning transport caps message bodies at 64KB by default, which the large message exceeds.
-            TransportKind.Learning => new LearningTransport { RestrictPayloadSize = false },
+            TransportKind.Learning => new LearningTransport
+            {
+                RestrictPayloadSize = false,
+                TransportTransactionMode = TransportTransactionMode.SendsAtomicWithReceive,
+            },
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Transport, "Unsupported transport"),
         };
 
-        // Set explicitly so results don't depend on each transport's default (SQL Server defaults to
-        // TransactionScope, which isn't supported on macOS/Linux).
-        transport.TransportTransactionMode = TransportTransactionMode.SendsAtomicWithReceive;
-        return transport;
+        endpointConfiguration.UseTransport(transport);
+
+        if (options.Transport == TransportKind.RabbitOutbox)
+        {
+            // Same persistence package and dialect as Octopus Server (ConfigureSqlPersistence). The installers create
+            // the outbox table.
+            var persistence = endpointConfiguration.UsePersistence<SqlPersistence>();
+            persistence.SqlDialect<SqlDialect.MsSqlServer>();
+            persistence.ConnectionBuilder(() => new SqlConnection(options.ConnectionString));
+            endpointConfiguration.EnableOutbox();
+        }
+
+        if (options.Transport == TransportKind.RabbitWithoutOutbox)
+        {
+            var idempotency = new IdempotencyBehavior(options.ConnectionString!);
+            endpointConfiguration.Pipeline.Register(
+                idempotency,
+                "Skips messages whose ID is already recorded in " + IdempotencyBehavior.TableName);
+            return idempotency;
+        }
+
+        return null;
     }
 }

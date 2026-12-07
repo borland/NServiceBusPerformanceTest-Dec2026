@@ -37,20 +37,38 @@ Each run puts a run identifier on its messages. If the queue contains messages f
 
 ## Transports
 
-The application can use two transports:
+The application can use four transports. Use the `--transport` option to select one:
 
-- **SQL Server.** This is the default transport.
-- **Learning.** This transport keeps the messages in files on the local disk. It does not need a server. The files are in the `.learningtransport` folder.
+| Value | Transport | Transaction mode | Outbox |
+|---|---|---|---|
+| `SqlAtomic` | SQL Server. This is the default. | `SendsAtomicWithReceive` | No |
+| `RabbitOutbox` | RabbitMQ, with quorum queues | `ReceiveOnly` | Yes. The outbox is in SQL Server. |
+| `RabbitWithoutOutbox` | RabbitMQ, with quorum queues | `ReceiveOnly` | No. The application does an idempotency check. |
+| `learning` | Learning. This transport keeps the messages in files in the `.learningtransport` folder. It does not need a server. | `SendsAtomicWithReceive` | No |
 
-For the two transports, the transaction mode is `SendsAtomicWithReceive`.
+The `RabbitOutbox` transport uses the NServiceBus outbox. The outbox prevents duplicate messages. The outbox keeps its data in a table in the SQL Server database. Thus `RabbitOutbox` needs a RabbitMQ server and a SQL Server.
+
+### Idempotency check for RabbitWithoutOutbox
+
+The `RabbitWithoutOutbox` transport does not use the outbox. Thus the application prevents duplicate messages itself:
+
+1. At start, the application creates the `dbo.ProcessedMessages` table, if it does not exist.
+2. Before the endpoint processes a message, the application adds the message ID to the table. It uses a `MERGE` statement with an exclusive table lock (`TABLOCKX, HOLDLOCK`).
+3. If the message ID is already in the table, the message is a duplicate. The endpoint does not process it.
+
+The benchmark does not send duplicate messages. Thus the result shows the cost of the check. At the end, the application shows the number of duplicates that it skipped.
+
+The `SqlAtomic` and `RabbitOutbox` transports do not do this check.
+
+> **NOTE:** The table keeps a row for each message. The application does not delete rows. To remove the rows, drop the table. The application creates it again at the next start.
 
 ## SQL Server database
 
-The SQL Server transport keeps the messages in tables in a SQL Server database.
+The `SqlAtomic` transport keeps the messages in tables in a SQL Server database. The `RabbitOutbox` transport keeps the outbox in a table in a SQL Server database. The `RabbitWithoutOutbox` transport keeps the IDs of the processed messages in a table in a SQL Server database.
 
 When the application starts, it connects to the `master` database. If the database in the connection string does not exist, the application creates it.
 
-Then the endpoint creates its queue tables in the database. If the tables exist, the endpoint uses them.
+Then the endpoint creates its tables in the database. If the tables exist, the endpoint uses them.
 
 The SQL Server login must have permission to create databases and tables.
 
@@ -59,11 +77,44 @@ The SQL Server login must have permission to create databases and tables.
 ## Prerequisites
 
 - .NET 10 SDK.
-- For the SQL Server transport, a SQL Server that you can connect to.
+- For the `SqlAtomic`, `RabbitOutbox` and `RabbitWithoutOutbox` transports, a SQL Server that you can connect to.
+- For the `RabbitOutbox` and `RabbitWithoutOutbox` transports, a RabbitMQ server. You can use Docker to start a RabbitMQ server. Refer to [Start a RabbitMQ server in Docker](#start-a-rabbitmq-server-in-docker).
+
+## Start a RabbitMQ server in Docker
+
+1. Start the RabbitMQ container:
+
+   ```sh
+   docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:4-management
+   ```
+
+2. Wait approximately 10 seconds. RabbitMQ must start before you start the benchmark.
+
+The user name is `guest` and the password is `guest`. The application uses these values by default.
+
+To see the queues, open the management UI at <http://localhost:15672>.
+
+To stop the container:
+
+```sh
+docker stop rabbitmq
+```
+
+To start the container again:
+
+```sh
+docker start rabbitmq
+```
+
+To remove the container and its queues:
+
+```sh
+docker rm -f rabbitmq
+```
 
 ## Start the benchmark
 
-### Start with the SQL Server transport
+### Start with the SqlAtomic transport
 
 1. Set the `NSB_SQLSERVER_CONNECTION` environment variable to the connection string:
 
@@ -79,6 +130,26 @@ The SQL Server login must have permission to create databases and tables.
 
 You can also give the connection string with the `--connection-string` option. This option overrides the environment variable.
 
+### Start with the RabbitOutbox or RabbitWithoutOutbox transport
+
+1. Make sure that the RabbitMQ server runs. Refer to [Start a RabbitMQ server in Docker](#start-a-rabbitmq-server-in-docker).
+
+2. Set the `NSB_SQLSERVER_CONNECTION` environment variable to the connection string. The outbox and the idempotency check use this database:
+
+   ```sh
+   export NSB_SQLSERVER_CONNECTION='Server=localhost;Database=NServiceBusPerfTest;User Id=sa;Password=<password>;TrustServerCertificate=true'
+   ```
+
+3. Start the benchmark from the root folder of the repository:
+
+   ```sh
+   dotnet run --project src/NServiceBusPerformanceTest -- --transport RabbitOutbox --message small --parallelism 1 --duration 5
+   ```
+
+   To use the transport without the outbox, use `--transport RabbitWithoutOutbox`.
+
+The default RabbitMQ connection string is `host=localhost;username=guest;password=guest`. To use a different RabbitMQ server, set the `NSB_RABBITMQ_CONNECTION` environment variable or use the `--rabbitmq-connection-string` option.
+
 ### Start with the learning transport
 
 1. Start the benchmark from the root folder of the repository:
@@ -91,8 +162,9 @@ You can also give the connection string with the `--connection-string` option. T
 
 | Option | Values | Default | Description |
 |---|---|---|---|
-| `-t`, `--transport` | `sqlserver`, `learning` | `sqlserver` | The transport to use. |
-| `-c`, `--connection-string` | A connection string | `NSB_SQLSERVER_CONNECTION` | The SQL Server connection string. The SQL Server transport must have a connection string. |
+| `-t`, `--transport` | `SqlAtomic`, `RabbitOutbox`, `RabbitWithoutOutbox`, `learning` | `SqlAtomic` | The transport to use. The values are not case-sensitive. |
+| `-c`, `--connection-string` | A connection string | `NSB_SQLSERVER_CONNECTION` | The SQL Server connection string. The `SqlAtomic`, `RabbitOutbox` and `RabbitWithoutOutbox` transports must have a connection string. |
+| `-r`, `--rabbitmq-connection-string` | A connection string | `NSB_RABBITMQ_CONNECTION`, else `host=localhost;username=guest;password=guest` | The RabbitMQ connection string. Only the `RabbitOutbox` and `RabbitWithoutOutbox` transports use it. |
 | `-m`, `--message` | `small`, `medium`, `large` | `small` | The message size to send. |
 | `-d`, `--duration` | A number of seconds, 1 or more | `30` | The duration of the benchmark. |
 | `-p`, `--parallelism` | A number, 1 or more | `1` | The maximum number of messages to process at the same time. |
@@ -106,6 +178,8 @@ At the end, the application shows these items:
 - The number of messages processed.
 - The duration.
 - The number of messages processed each second.
+
+For the `RabbitWithoutOutbox` transport, the application also shows the number of duplicate messages that it skipped.
 
 If the endpoint removed messages from a previous run, the application shows the number of these messages.
 

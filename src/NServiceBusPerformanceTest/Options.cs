@@ -2,7 +2,17 @@ namespace NServiceBusPerformanceTest;
 
 public enum TransportKind
 {
-    SqlServer,
+    // SQL Server transport in SendsAtomicWithReceive mode. No outbox.
+    SqlAtomic,
+
+    // RabbitMQ transport in ReceiveOnly mode, with the NServiceBus outbox stored in SQL Server (SQL persistence).
+    RabbitOutbox,
+
+    // RabbitMQ transport in ReceiveOnly mode, without the outbox. The app does its own idempotency check against a
+    // SQL Server table (see IdempotencyBehavior).
+    RabbitWithoutOutbox,
+
+    // File-based learning transport. No server needed.
     Learning,
 }
 
@@ -16,19 +26,34 @@ public enum MessageKind
 public sealed record Options(
     TransportKind Transport,
     string? ConnectionString,
+    string RabbitMqConnectionString,
     MessageKind Message,
     TimeSpan Duration,
     int Parallelism,
     int Backlog)
 {
     public const string ConnectionStringEnvironmentVariable = "NSB_SQLSERVER_CONNECTION";
+    public const string RabbitMqConnectionStringEnvironmentVariable = "NSB_RABBITMQ_CONNECTION";
+    public const string DefaultRabbitMqConnectionString = "host=localhost;username=guest;password=guest";
+
+    public bool NeedsSqlServer => RequiresSqlServer(Transport);
+
+    static bool RequiresSqlServer(TransportKind transport) =>
+        transport is TransportKind.SqlAtomic or TransportKind.RabbitOutbox or TransportKind.RabbitWithoutOutbox;
 
     public const string Usage = $"""
         Usage: NServiceBusPerformanceTest [options]
 
-          -t, --transport <sqlserver|learning>   Transport to use (default: sqlserver)
-          -c, --connection-string <value>        SQL Server connection string
+          -t, --transport <SqlAtomic|RabbitOutbox|RabbitWithoutOutbox|learning>
+                                                 Transport to use (default: SqlAtomic)
+          -c, --connection-string <value>        SQL Server connection string, for SqlAtomic, RabbitOutbox
+                                                 and RabbitWithoutOutbox
                                                  (default: ${ConnectionStringEnvironmentVariable} environment variable)
+          -r, --rabbitmq-connection-string <value>
+                                                 RabbitMQ connection string, for RabbitOutbox and
+                                                 RabbitWithoutOutbox
+                                                 (default: ${RabbitMqConnectionStringEnvironmentVariable} environment variable,
+                                                 else {DefaultRabbitMqConnectionString})
           -m, --message <small|medium|large>     Message size to send (default: small)
           -d, --duration <seconds>               How long to run the benchmark for (default: 30)
           -p, --parallelism <number>             Number of messages in flight at once (default: 1)
@@ -38,8 +63,13 @@ public sealed record Options(
 
     public static Options Parse(string[] args)
     {
-        var transport = TransportKind.SqlServer;
+        var transport = TransportKind.SqlAtomic;
         var connectionString = Environment.GetEnvironmentVariable(ConnectionStringEnvironmentVariable);
+        var rabbitMqConnectionString = Environment.GetEnvironmentVariable(RabbitMqConnectionStringEnvironmentVariable);
+        if (string.IsNullOrWhiteSpace(rabbitMqConnectionString))
+        {
+            rabbitMqConnectionString = DefaultRabbitMqConnectionString;
+        }
         var message = MessageKind.Small;
         var durationSeconds = 30;
         var parallelism = 1;
@@ -58,13 +88,19 @@ public sealed record Options(
                 case "-t" or "--transport":
                     transport = NextValue().ToLowerInvariant() switch
                     {
-                        "sqlserver" or "sql" => TransportKind.SqlServer,
+                        "sqlatomic" => TransportKind.SqlAtomic,
+                        "rabbitoutbox" => TransportKind.RabbitOutbox,
+                        "rabbitwithoutoutbox" => TransportKind.RabbitWithoutOutbox,
                         "learning" => TransportKind.Learning,
-                        var other => throw new ArgumentException($"Unknown transport '{other}'. Expected sqlserver or learning."),
+                        _ => throw new ArgumentException(
+                            $"Unknown transport '{args[i]}'. Expected SqlAtomic, RabbitOutbox, RabbitWithoutOutbox or learning."),
                     };
                     break;
                 case "-c" or "--connection-string":
                     connectionString = NextValue();
+                    break;
+                case "-r" or "--rabbitmq-connection-string":
+                    rabbitMqConnectionString = NextValue();
                     break;
                 case "-m" or "--message":
                     var messageValue = NextValue();
@@ -102,12 +138,12 @@ public sealed record Options(
             throw new ArgumentException("--backlog must be 0 or more");
         }
 
-        if (transport == TransportKind.SqlServer && string.IsNullOrWhiteSpace(connectionString))
+        if (RequiresSqlServer(transport) && string.IsNullOrWhiteSpace(connectionString))
         {
             throw new ArgumentException(
-                $"The SQL Server transport needs a connection string: pass --connection-string or set {ConnectionStringEnvironmentVariable}.");
+                $"The {transport} transport needs a SQL Server connection string: pass --connection-string or set {ConnectionStringEnvironmentVariable}.");
         }
 
-        return new Options(transport, connectionString, message, TimeSpan.FromSeconds(durationSeconds), parallelism, backlog);
+        return new Options(transport, connectionString, rabbitMqConnectionString, message, TimeSpan.FromSeconds(durationSeconds), parallelism, backlog);
     }
 }

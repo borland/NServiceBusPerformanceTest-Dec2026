@@ -44,12 +44,15 @@ dotnet run --project src/NServiceBusPerformanceTest -- --message small --paralle
 
 | Option | Default | Notes |
 |---|---|---|
-| `-t, --transport sqlserver\|learning` | sqlserver | The learning transport is file-based in `.learningtransport/` (gitignored) and needs no server |
-| `-c, --connection-string` | `$NSB_SQLSERVER_CONNECTION` | Required for SQL Server |
+| `-t, --transport SqlAtomic\|RabbitOutbox\|RabbitWithoutOutbox\|learning` | SqlAtomic | Case-insensitive. The learning transport is file-based in `.learningtransport/` (gitignored) and needs no server |
+| `-c, --connection-string` | `$NSB_SQLSERVER_CONNECTION` | Required for SqlAtomic, RabbitOutbox and RabbitWithoutOutbox (outbox / idempotency table live in SQL Server) |
+| `-r, --rabbitmq-connection-string` | `$NSB_RABBITMQ_CONNECTION`, else `host=localhost;username=guest;password=guest` | RabbitOutbox and RabbitWithoutOutbox |
 | `-m, --message small\|medium\|large` | small | |
 | `-d, --duration <seconds>` | 30 | |
 | `-p, --parallelism <n>` | 1 | Also sets `LimitMessageProcessingConcurrencyTo` |
 | `-b, --backlog <n>` | 0 | Extra messages kept waiting in the queue |
+
+RabbitMQ runs in Docker (the user has no local RabbitMQ): `docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:4-management`, or `docker start rabbitmq` if the container exists.
 
 `sqlcmd` is not installed. The app creates the database itself, and `EnableInstallers()` creates the queue tables.
 
@@ -66,7 +69,10 @@ Expected log noise that you can ignore:
 - Rate = messages processed before the deadline / duration.
 - Each run tags its messages with a `NServiceBusPerformanceTest.RunId` header. Messages left over from earlier runs are consumed without a replacement and reported as "Dropped".
 - The message instance is built once and reused, so generating sample data isn't measured.
-- The transaction mode is explicitly `SendsAtomicWithReceive`, as the user decided: no flag, and it matches the Octopus ExecutionsEndpoint. The SQL transport defaults to TransactionScope, which isn't supported on macOS.
+- The transaction mode is explicit per transport, in `TransportConfiguration.cs`:
+  - `SqlAtomic`: `SendsAtomicWithReceive`, as the user decided; it matches the Octopus ExecutionsEndpoint. The SQL transport defaults to TransactionScope, which isn't supported on macOS.
+  - `RabbitOutbox`: NServiceBus.RabbitMQ 11.2.2, conventional topology, quorum queues, `ReceiveOnly` (the most RabbitMQ supports), plus `EnableOutbox()` with NServiceBus.Persistence.Sql 9.1.0 (MsSqlServer dialect; the same package/version Octopus uses). The installers run `Outbox_Create.sql` against the SQL database. No outbox schema is set, so the table is in `dbo`.
+  - `RabbitWithoutOutbox`: same RabbitMQ setup, no outbox or persistence. Idempotency is hand-rolled, as the user specified, in `IdempotencyBehavior.cs`: a pipeline behavior on `IIncomingPhysicalMessageContext`, registered only for this mode. It upserts the message ID into `dbo.ProcessedMessages` with `MERGE ... WITH (TABLOCKX, HOLDLOCK)` (one connection per message) and skips the handler if the row already existed. The user asked for "tablock"; TABLOCKX was chosen because shared TABLOCK lets concurrent upserts deadlock on lock conversion. Program creates the table at startup. Rows are never deleted. The benchmark sends no real duplicates; it measures the check's cost. The ID is recorded before the handler runs and isn't in a transaction with the sends, so a handler failure after recording would make the retry look like a duplicate; that's acceptable here because the user only wants the cost of the check.
 
 ## Key finding: the SQL transport's queue peek delay
 
@@ -112,6 +118,8 @@ How Octopus Server configures NServiceBus (verified in `~/Dev/OctopusDeploy/sour
   - `7330c56` README
   - then a commit adding the benchmark, `--backlog`, the 100 ms peek delay, the updated README, `benchmarks-stage1.md` and this file
 - **Stage 1 results:** in `benchmarks-stage1.md`, covering peek delays of 1 s and 100 ms, backlog 0 and 10, small and large messages, parallelism 1.
+- **RabbitOutbox, first result** (small, parallelism 1, backlog 0, 5 s, Debug build): 875 processed, 175.0 msg/s.
+- **RabbitWithoutOutbox, first result** (small, parallelism 1, backlog 0, 5 s, Debug build): 2,004 processed, 400.8 msg/s, 0 duplicates skipped.
 - **Possible next steps** (not yet requested by the user):
   - repeat runs in a Release build, with a warm-up
   - higher parallelism, for example Octopus's 2 × cores
