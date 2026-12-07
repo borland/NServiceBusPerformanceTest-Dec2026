@@ -1,4 +1,3 @@
-﻿using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -23,28 +22,18 @@ catch (Exception ex) when (ex is ArgumentException or FormatException)
     return 1;
 }
 
-MessageKind[] kinds = options.Message == MessageKind.All
-    ? [MessageKind.Small, MessageKind.Medium, MessageKind.Large]
-    : [options.Message];
-var total = kinds.Length * options.Count;
-
-foreach (var kind in kinds)
-{
-    var sample = MessageFactory.Create(kind, 0);
-    var size = JsonSerializer.SerializeToUtf8Bytes(sample, sample.GetType()).Length;
-    Console.WriteLine($"{kind} message: ~{size:N0} bytes as JSON");
-}
-
-var tracker = new ReceiveTracker(total);
+var benchmark = new Benchmark(options.Message, options.Parallelism, options.Backlog, options.Duration);
+var messageSize = JsonSerializer.SerializeToUtf8Bytes(benchmark.Message, benchmark.Message.GetType()).Length;
 
 var endpointConfiguration = new EndpointConfiguration("NServiceBusPerformanceTest");
 endpointConfiguration.UseSerialization<SystemJsonSerializer>();
 endpointConfiguration.UseTransport(TransportConfiguration.Create(options));
 endpointConfiguration.EnableInstallers();
+endpointConfiguration.LimitMessageProcessingConcurrencyTo(options.Parallelism);
 
 // args are deliberately not passed to the host builder: they're handled by Options, not host configuration.
 var builder = Host.CreateApplicationBuilder();
-builder.Services.AddSingleton(tracker);
+builder.Services.AddSingleton(benchmark);
 builder.Services.AddNServiceBusEndpoint(endpointConfiguration);
 using var host = builder.Build();
 
@@ -53,33 +42,35 @@ if (options.Transport == TransportKind.SqlServer)
     await SqlServerDatabase.EnsureExists(options.ConnectionString!);
 }
 
-Console.WriteLine($"Starting endpoint using the {options.Transport} transport");
 await host.StartAsync();
 try
 {
-    var messageSession = host.Services.GetRequiredService<IMessageSession>();
+    Console.WriteLine(
+        $"Running {options.Message} messages (~{messageSize:N0} bytes as JSON) on the {options.Transport} transport " +
+        $"with parallelism {options.Parallelism} and backlog {options.Backlog} for {options.Duration.TotalSeconds:N0}s");
 
-    var stopwatch = Stopwatch.StartNew();
-    for (var i = 0; i < options.Count; i++)
-    {
-        foreach (var kind in kinds)
-        {
-            await messageSession.SendLocal(MessageFactory.Create(kind, i));
-        }
-    }
-    Console.WriteLine($"Sent {total:N0} message(s) in {stopwatch.Elapsed}");
+    await benchmark.Start(host.Services.GetRequiredService<IMessageSession>());
+    await Task.Delay(options.Duration);
 
     try
     {
-        await tracker.AllReceived.WaitAsync(options.Timeout);
+        await benchmark.Drained.WaitAsync(TimeSpan.FromSeconds(30));
     }
     catch (TimeoutException)
     {
-        Console.Error.WriteLine($"Timed out after {options.Timeout}: received {tracker.Received:N0} of {total:N0} message(s)");
-        return 2;
+        Console.Error.WriteLine("Warning: in-flight messages did not finish within 30s of the run ending.");
     }
 
-    Console.WriteLine($"Received all {total:N0} message(s) in {stopwatch.Elapsed}");
+    var processed = benchmark.Processed;
+    Console.WriteLine();
+    Console.WriteLine($"Messages processed: {processed:N0}");
+    Console.WriteLine($"Duration:           {options.Duration.TotalSeconds:N0}s");
+    Console.WriteLine($"Messages/second:    {processed / options.Duration.TotalSeconds:N1}");
+    if (benchmark.StaleDropped > 0)
+    {
+        Console.WriteLine($"Dropped {benchmark.StaleDropped:N0} message(s) left over from earlier runs");
+    }
+
     return 0;
 }
 finally

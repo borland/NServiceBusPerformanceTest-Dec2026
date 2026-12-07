@@ -11,15 +11,15 @@ public enum MessageKind
     Small,
     Medium,
     Large,
-    All,
 }
 
 public sealed record Options(
     TransportKind Transport,
     string? ConnectionString,
     MessageKind Message,
-    int Count,
-    TimeSpan Timeout)
+    TimeSpan Duration,
+    int Parallelism,
+    int Backlog)
 {
     public const string ConnectionStringEnvironmentVariable = "NSB_SQLSERVER_CONNECTION";
 
@@ -29,9 +29,10 @@ public sealed record Options(
           -t, --transport <sqlserver|learning>   Transport to use (default: sqlserver)
           -c, --connection-string <value>        SQL Server connection string
                                                  (default: ${ConnectionStringEnvironmentVariable} environment variable)
-          -m, --message <small|medium|large|all> Message type(s) to send (default: all)
-          -n, --count <number>                   Number of each message type to send (default: 1)
-              --timeout <seconds>                Time to wait for all messages to be received (default: 120)
+          -m, --message <small|medium|large>     Message size to send (default: small)
+          -d, --duration <seconds>               How long to run the benchmark for (default: 30)
+          -p, --parallelism <number>             Number of messages in flight at once (default: 1)
+          -b, --backlog <number>                 Extra messages kept waiting in the queue (default: 0)
           -h, --help                             Show this help
         """;
 
@@ -39,9 +40,10 @@ public sealed record Options(
     {
         var transport = TransportKind.SqlServer;
         var connectionString = Environment.GetEnvironmentVariable(ConnectionStringEnvironmentVariable);
-        var message = MessageKind.All;
-        var count = 1;
-        var timeout = TimeSpan.FromSeconds(120);
+        var message = MessageKind.Small;
+        var durationSeconds = 30;
+        var parallelism = 1;
+        var backlog = 0;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -68,23 +70,36 @@ public sealed record Options(
                     var messageValue = NextValue();
                     if (!Enum.TryParse(messageValue, ignoreCase: true, out message) || !Enum.IsDefined(message))
                     {
-                        throw new ArgumentException($"Unknown message type '{messageValue}'. Expected small, medium, large or all.");
+                        throw new ArgumentException($"Unknown message size '{messageValue}'. Expected small, medium or large.");
                     }
                     break;
-                case "-n" or "--count":
-                    count = int.Parse(NextValue());
+                case "-d" or "--duration":
+                    durationSeconds = int.Parse(NextValue());
                     break;
-                case "--timeout":
-                    timeout = TimeSpan.FromSeconds(int.Parse(NextValue()));
+                case "-p" or "--parallelism":
+                    parallelism = int.Parse(NextValue());
+                    break;
+                case "-b" or "--backlog":
+                    backlog = int.Parse(NextValue());
                     break;
                 default:
                     throw new ArgumentException($"Unknown argument '{arg}'");
             }
         }
 
-        if (count < 1)
+        if (durationSeconds < 1)
         {
-            throw new ArgumentException("--count must be at least 1");
+            throw new ArgumentException("--duration must be at least 1 second");
+        }
+
+        if (parallelism < 1)
+        {
+            throw new ArgumentException("--parallelism must be at least 1");
+        }
+
+        if (backlog < 0)
+        {
+            throw new ArgumentException("--backlog must be 0 or more");
         }
 
         if (transport == TransportKind.SqlServer && string.IsNullOrWhiteSpace(connectionString))
@@ -93,6 +108,6 @@ public sealed record Options(
                 $"The SQL Server transport needs a connection string: pass --connection-string or set {ConnectionStringEnvironmentVariable}.");
         }
 
-        return new Options(transport, connectionString, message, count, timeout);
+        return new Options(transport, connectionString, message, TimeSpan.FromSeconds(durationSeconds), parallelism, backlog);
     }
 }

@@ -1,0 +1,118 @@
+# Agents: start here
+
+Read this before working on the project. It records the context, decisions and working conventions from earlier sessions.
+
+## What this project is
+
+This is a .NET 10 console app that benchmarks NServiceBus with the SQL Server transport. It sends one message size (small, medium or large) at a set parallelism for a set duration. At the end it prints the number of messages processed and the messages per second.
+
+The aim is to understand NServiceBus/SQL Server transport throughput as Octopus Server configures it. The Octopus Server source is at `~/Dev/OctopusDeploy/source`.
+
+## Layout
+
+```
+NServiceBusPerformanceTest.slnx
+README.md                    User-facing docs, written in ASD-STE100 Simplified Technical English (keep that style)
+agents-start-here.md         This file
+src/NServiceBusPerformanceTest/
+  Program.cs                 Parses options, builds a generic host with AddNServiceBusEndpoint, runs the benchmark, prints results
+  Options.cs                 Hand-rolled command line parsing and usage text (no System.CommandLine)
+  Benchmark.cs               The benchmark loop (see "How the benchmark works")
+  Handlers.cs                One thin handler per message type; each calls Benchmark.Handle
+  TransportConfiguration.cs  Builds the SqlServer or Learning transport; sets the transaction mode and peek delay
+  SqlServerDatabase.cs       Creates the database named in the connection string if it doesn't exist
+  Messages/                  SmallMessage (~156 B JSON), MediumMessage (~4 KB), LargeMessage (~99 KB), and a
+                             MessageFactory that builds them deterministically from a seed
+```
+
+## Versions
+
+- .NET SDK 11 is installed, but the project targets `net10.0` because the user wants .NET 10.
+- NServiceBus 10.2.10.
+- NServiceBus.Transport.SqlServer 9.3.0. Octopus Server uses the same NServiceBus and SQL transport versions.
+- Microsoft.Extensions.Hosting is pinned to 10.0.x to match net10.0. Don't let it float to 11.x.
+- Self-hosting through `Endpoint.Start` and `RegisterComponents` is obsolete in NServiceBus 10.2 and becomes an error in 11. Use the generic host with `services.AddNServiceBusEndpoint(...)`, and get `IMessageSession` from DI.
+
+## Running it
+
+A transient local dev SQL Server is available: `localhost`, user `sa`, password `your-password-here`. The user said it's fine to create databases on it.
+
+```sh
+export NSB_SQLSERVER_CONNECTION='Server=localhost;Database=NServiceBusPerfTest;User Id=sa;Password=your-password-here;TrustServerCertificate=true'
+dotnet run --project src/NServiceBusPerformanceTest -- --message small --parallelism 1 --backlog 0 --duration 20
+```
+
+| Option | Default | Notes |
+|---|---|---|
+| `-t, --transport sqlserver\|learning` | sqlserver | The learning transport is file-based in `.learningtransport/` (gitignored) and needs no server |
+| `-c, --connection-string` | `$NSB_SQLSERVER_CONNECTION` | Required for SQL Server |
+| `-m, --message small\|medium\|large` | small | |
+| `-d, --duration <seconds>` | 30 | |
+| `-p, --parallelism <n>` | 1 | Also sets `LimitMessageProcessingConcurrencyTo` |
+| `-b, --backlog <n>` | 0 | Extra messages kept waiting in the queue |
+
+`sqlcmd` is not installed. The app creates the database itself, and `EnableInstallers()` creates the queue tables.
+
+Expected log noise that you can ignore:
+
+- the trial-license notice
+- the MD5 host-ID warning
+- the SQL transport "Max Pool Size not configured" warning
+
+## How the benchmark works
+
+- The endpoint sends messages to itself. At start it seeds `parallelism + backlog` messages. Each handled message sends one replacement until the deadline, so the number of messages in the system stays constant and the queue is left empty at the end.
+- After the deadline, handlers stop sending replacements. The app waits up to 30 s for all seeded messages to be handled (the "drain").
+- Rate = messages processed before the deadline / duration.
+- Each run tags its messages with a `NServiceBusPerformanceTest.RunId` header. Messages left over from earlier runs are consumed without a replacement and reported as "Dropped".
+- The message instance is built once and reused, so generating sample data isn't measured.
+- The transaction mode is explicitly `SendsAtomicWithReceive`, as the user decided: no flag, and it matches the Octopus ExecutionsEndpoint. The SQL transport defaults to TransactionScope, which isn't supported on macOS.
+
+## Key finding: the SQL transport's queue peek delay
+
+- With parallelism 1 and backlog 0, the rate was about 0.9 msg/s regardless of message size.
+- The cause is the SQL transport's queue peeker. While the single message is being handled, it peeks the queue, finds 0 committed messages, and waits `QueuePeeker.Delay` (default 1 s).
+- There are two mitigations:
+  1. **`--backlog`:** keeps committed messages in the queue, so peeks never come back empty.
+  2. **A shorter peek delay:** Octopus Server sets `QueuePeeker.Delay = 100 ms` on all SQL endpoints. The benchmark now does the same, in `TransportConfiguration.cs`.
+
+Results with the **1 s default peek delay** (20 s runs, parallelism 1). For the full before/after comparison with 100 ms, see `benchmarks-stage1.md`:
+
+| Message | Backlog | Processed | msg/s |
+|---|---|---|---|
+| small | 0 | 19 | 0.9 |
+| small | 10 | 8,049 | 402.4 |
+| large | 0 | 19 | 0.9 |
+| large | 10 | 4,197 | 209.8 |
+
+How Octopus Server configures NServiceBus (verified in `~/Dev/OctopusDeploy/source`):
+
+- **Shared SQL transport setup:** `Octopus.Core/Infrastructure/ServiceBus/EndpointConfigurationExtensionMethods.cs`. `ConfigureSqlTransport` is at lines ~69-109 and `ConfigureQueuePeeker` at lines ~520-581.
+- **Queue peeker:**
+  - The peek delay defaults to 100 ms; the env var `OCTOPUS__NServiceBus__{endpoint}__QueuePeekerDelayMS` can set it, but not below 100.
+  - `MaxRecordsToPeek` keeps the NServiceBus default.
+  - It was introduced in PR #33934 (commit `edc3cfdc8a7c`), which says 100 ms is about 20% faster end to end for N=1.
+- **ExecutionsEndpoint** (`Octopus.Server/ExecutionsV2/Infrastructure/ExecutionEndpoints/ExecutionsConfiguredEndpoint.cs`): `SendsAtomicWithReceive`, and concurrency of 2 × `Environment.ProcessorCount`.
+- **Other settings:** Octopus sets `DefaultSchema = "NSB"`. The benchmark doesn't, because it only changes where the tables live. Octopus sets no circuit breaker, `HeadSweepInterval` or prefetch.
+- **In-memory queue:** LowDbUsageExecutionsEndpoint sends messages to itself through a custom in-memory queue (`Octopus.Core/Infrastructure/ServiceBus/LocalInMemoryQueue/`). It isn't used here because it would change what's measured.
+
+## Working conventions (from the user)
+
+- **Delegate routine work to the `haiku-runner` subagent:** builds, test runs, benchmark runs, MCP calls, broad searches and mechanical edits. Give it exact commands and exact code or find/replace text. Have it report short facts, with failures quoted in full. Decisions, design and fixing failures stay with the main agent.
+- **Run one subagent at a time per task.** A subagent's hand-back message can arrive after its completion notification. Don't check files early, decide it did nothing and launch a duplicate; that happened once and the user had to point it out.
+- **Run benchmarks sequentially, never in parallel,** so runs don't compete for the database.
+- **Commit only when the user asks.** End each commit message with a `Co-Authored-By` trailer for the model in use. The repo's git identity uses a personal gmail address; the user hasn't asked to change it.
+- **README style:** ASD-STE100. Short sentences, active voice, imperative instructions, one instruction per step.
+
+## State when this file was written
+
+- **Committed:**
+  - `920ecd4` Initial Commit
+  - `1376d6b` send/receive of small/medium/large messages
+  - `7330c56` README
+  - then a commit adding the benchmark, `--backlog`, the 100 ms peek delay, the updated README, `benchmarks-stage1.md` and this file
+- **Stage 1 results:** in `benchmarks-stage1.md`, covering peek delays of 1 s and 100 ms, backlog 0 and 10, small and large messages, parallelism 1.
+- **Possible next steps** (not yet requested by the user):
+  - repeat runs in a Release build, with a warm-up
+  - higher parallelism, for example Octopus's 2 × cores
+  - medium messages

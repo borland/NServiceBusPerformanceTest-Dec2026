@@ -8,7 +8,12 @@ public static class TransportConfiguration
     {
         TransportDefinition transport = options.Transport switch
         {
-            TransportKind.SqlServer => new SqlServerTransport(options.ConnectionString!),
+            TransportKind.SqlServer => new SqlServerTransport(options.ConnectionString!)
+            {
+                // Matches Octopus Server (EndpointConfigurationExtensionMethods.ConfigureQueuePeeker): the default
+                // 1s delay before re-polling an empty queue leaves the endpoint idle between sequential messages.
+                QueuePeeker = { Delay = TimeSpan.FromMilliseconds(100) },
+            },
             // The learning transport caps message bodies at 64KB by default, which the large message exceeds.
             TransportKind.Learning => new LearningTransport { RestrictPayloadSize = false },
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Transport, "Unsupported transport"),
