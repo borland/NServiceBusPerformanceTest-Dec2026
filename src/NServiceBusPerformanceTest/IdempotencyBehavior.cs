@@ -11,11 +11,17 @@ namespace NServiceBusPerformanceTest;
 // Runs before deserialization (physical message stage), so duplicates cost no deserialization work.
 public sealed class IdempotencyBehavior(string connectionString) : Behavior<IIncomingPhysicalMessageContext>
 {
+    // Enlist=false: the upsert must never join an ambient transaction, so its table lock is held only for the
+    // single auto-committed MERGE statement and is released before the handler (and its sends) run.
+    readonly string upsertConnectionString =
+        new SqlConnectionStringBuilder(connectionString) { Enlist = false }.ConnectionString;
+
     public const string TableName = "dbo.ProcessedMessages";
 
     // TABLOCKX rather than TABLOCK: TABLOCK takes a shared table lock, so two concurrent upserts can both hold it
     // and then deadlock converting to exclusive for the insert. HOLDLOCK keeps the lock to the end of the
-    // statement so the existence check and the insert are atomic.
+    // statement so the existence check and the insert are atomic. The statement runs in its own autocommit
+    // transaction, so the exclusive lock covers only this check, not the message processing.
     const string UpsertSql = $"""
         MERGE {TableName} WITH (TABLOCKX, HOLDLOCK) AS target
         USING (VALUES (@MessageId)) AS source (MessageId)
@@ -31,7 +37,7 @@ public sealed class IdempotencyBehavior(string connectionString) : Behavior<IInc
     public override async Task Invoke(IIncomingPhysicalMessageContext context, Func<Task> next)
     {
         bool isFirstTime;
-        await using (var connection = new SqlConnection(connectionString))
+        await using (var connection = new SqlConnection(upsertConnectionString))
         {
             await connection.OpenAsync(context.CancellationToken);
             await using var command = connection.CreateCommand();

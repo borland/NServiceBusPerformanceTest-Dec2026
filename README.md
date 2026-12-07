@@ -53,7 +53,7 @@ The `RabbitOutbox` transport uses the NServiceBus outbox. The outbox prevents du
 The `RabbitWithoutOutbox` transport does not use the outbox. Thus the application prevents duplicate messages itself:
 
 1. At start, the application creates the `dbo.ProcessedMessages` table, if it does not exist.
-2. Before the endpoint processes a message, the application adds the message ID to the table. It uses a `MERGE` statement with an exclusive table lock (`TABLOCKX, HOLDLOCK`).
+2. Before the endpoint processes a message, the application adds the message ID to the table. It uses a `MERGE` statement with an exclusive table lock (`TABLOCKX, HOLDLOCK`). The lock applies only to this statement. The application releases the lock before the endpoint processes the message.
 3. If the message ID is already in the table, the message is a duplicate. The endpoint does not process it.
 
 The benchmark does not send duplicate messages. Thus the result shows the cost of the check. At the end, the application shows the number of duplicates that it skipped.
