@@ -37,34 +37,37 @@ Each run puts a run identifier on its messages. If the queue contains messages f
 
 ## Transports
 
-The application can use four transports. Use the `--transport` option to select one:
+The application can use five transports. Use the `--transport` option to select one:
 
 | Value | Transport | Transaction mode | Outbox |
 |---|---|---|---|
 | `SqlAtomic` | SQL Server. This is the default. | `SendsAtomicWithReceive` | No |
 | `RabbitOutbox` | RabbitMQ, with quorum queues | `ReceiveOnly` | Yes. The outbox is in SQL Server. |
-| `RabbitWithoutOutbox` | RabbitMQ, with quorum queues | `ReceiveOnly` | No. The application does an idempotency check. |
+| `RabbitWithManualIdempotency` | RabbitMQ, with quorum queues | `ReceiveOnly` | No. The application does an idempotency check. |
+| `RabbitWithoutIdempotency` | RabbitMQ, with quorum queues | `ReceiveOnly` | No. The application does no idempotency check. |
 | `learning` | Learning. This transport keeps the messages in files in the `.learningtransport` folder. It does not need a server. | `SendsAtomicWithReceive` | No |
 
 The `RabbitOutbox` transport uses the NServiceBus outbox. The outbox prevents duplicate messages. The outbox keeps its data in a table in the SQL Server database. Thus `RabbitOutbox` needs a RabbitMQ server and a SQL Server.
 
-### Idempotency check for RabbitWithoutOutbox
+The `RabbitWithoutIdempotency` transport does not prevent duplicate messages. If RabbitMQ sends a message again, the endpoint processes it again. Use this transport only to measure RabbitMQ without an outbox or an idempotency check. It does not need a SQL Server.
 
-The `RabbitWithoutOutbox` transport does not use the outbox. Thus the application prevents duplicate messages itself:
+### Idempotency check for RabbitWithManualIdempotency
+
+The `RabbitWithManualIdempotency` transport does not use the outbox. Thus the application prevents duplicate messages itself:
 
 1. At start, the application creates the `dbo.ProcessedMessages` table, if it does not exist.
-2. Before the endpoint processes a message, the application adds the message ID to the table. It uses a `MERGE` statement with an exclusive table lock (`TABLOCKX, HOLDLOCK`). The lock applies only to this statement. The application releases the lock before the endpoint processes the message.
-3. If the message ID is already in the table, the message is a duplicate. The endpoint does not process it.
+2. Before the endpoint processes a message, the application adds the message ID to the table. It uses an `INSERT` statement. The primary key on the message ID prevents two rows with the same ID.
+3. If the `INSERT` fails because the message ID is already in the table, the message is a duplicate. The endpoint does not process it.
 
 The benchmark does not send duplicate messages. Thus the result shows the cost of the check. At the end, the application shows the number of duplicates that it skipped.
 
-The `SqlAtomic` and `RabbitOutbox` transports do not do this check.
+The `SqlAtomic`, `RabbitOutbox` and `RabbitWithoutIdempotency` transports do not do this check.
 
 > **NOTE:** The table keeps a row for each message. The application does not delete rows. To remove the rows, drop the table. The application creates it again at the next start.
 
 ## SQL Server database
 
-The `SqlAtomic` transport keeps the messages in tables in a SQL Server database. The `RabbitOutbox` transport keeps the outbox in a table in a SQL Server database. The `RabbitWithoutOutbox` transport keeps the IDs of the processed messages in a table in a SQL Server database.
+The `SqlAtomic` transport keeps the messages in tables in a SQL Server database. The `RabbitOutbox` transport keeps the outbox in a table in a SQL Server database. The `RabbitWithManualIdempotency` transport keeps the IDs of the processed messages in a table in a SQL Server database.
 
 When the application starts, it connects to the `master` database. If the database in the connection string does not exist, the application creates it.
 
@@ -77,8 +80,8 @@ The SQL Server login must have permission to create databases and tables.
 ## Prerequisites
 
 - .NET 10 SDK.
-- For the `SqlAtomic`, `RabbitOutbox` and `RabbitWithoutOutbox` transports, a SQL Server that you can connect to.
-- For the `RabbitOutbox` and `RabbitWithoutOutbox` transports, a RabbitMQ server. You can use Docker to start a RabbitMQ server. Refer to [Start a RabbitMQ server in Docker](#start-a-rabbitmq-server-in-docker).
+- For the `SqlAtomic`, `RabbitOutbox` and `RabbitWithManualIdempotency` transports, a SQL Server that you can connect to.
+- For the `RabbitOutbox`, `RabbitWithManualIdempotency` and `RabbitWithoutIdempotency` transports, a RabbitMQ server. You can use Docker to start a RabbitMQ server. Refer to [Start a RabbitMQ server in Docker](#start-a-rabbitmq-server-in-docker).
 
 ## Start a RabbitMQ server in Docker
 
@@ -130,11 +133,11 @@ docker rm -f rabbitmq
 
 You can also give the connection string with the `--connection-string` option. This option overrides the environment variable.
 
-### Start with the RabbitOutbox or RabbitWithoutOutbox transport
+### Start with a RabbitMQ transport
 
 1. Make sure that the RabbitMQ server runs. Refer to [Start a RabbitMQ server in Docker](#start-a-rabbitmq-server-in-docker).
 
-2. Set the `NSB_SQLSERVER_CONNECTION` environment variable to the connection string. The outbox and the idempotency check use this database:
+2. Set the `NSB_SQLSERVER_CONNECTION` environment variable to the connection string. The outbox and the idempotency check use this database. The `RabbitWithoutIdempotency` transport does not use it:
 
    ```sh
    export NSB_SQLSERVER_CONNECTION='Server=localhost;Database=NServiceBusPerfTest;User Id=sa;Password=<password>;TrustServerCertificate=true'
@@ -146,7 +149,7 @@ You can also give the connection string with the `--connection-string` option. T
    dotnet run --project src/NServiceBusPerformanceTest -- --transport RabbitOutbox --message small --parallelism 1 --duration 5
    ```
 
-   To use the transport without the outbox, use `--transport RabbitWithoutOutbox`.
+   To use the transport without the outbox, use `--transport RabbitWithManualIdempotency`. To use the transport without the outbox and without the idempotency check, use `--transport RabbitWithoutIdempotency`.
 
 The default RabbitMQ connection string is `host=localhost;username=guest;password=guest`. To use a different RabbitMQ server, set the `NSB_RABBITMQ_CONNECTION` environment variable or use the `--rabbitmq-connection-string` option.
 
@@ -162,9 +165,9 @@ The default RabbitMQ connection string is `host=localhost;username=guest;passwor
 
 | Option | Values | Default | Description |
 |---|---|---|---|
-| `-t`, `--transport` | `SqlAtomic`, `RabbitOutbox`, `RabbitWithoutOutbox`, `learning` | `SqlAtomic` | The transport to use. The values are not case-sensitive. |
-| `-c`, `--connection-string` | A connection string | `NSB_SQLSERVER_CONNECTION` | The SQL Server connection string. The `SqlAtomic`, `RabbitOutbox` and `RabbitWithoutOutbox` transports must have a connection string. |
-| `-r`, `--rabbitmq-connection-string` | A connection string | `NSB_RABBITMQ_CONNECTION`, else `host=localhost;username=guest;password=guest` | The RabbitMQ connection string. Only the `RabbitOutbox` and `RabbitWithoutOutbox` transports use it. |
+| `-t`, `--transport` | `SqlAtomic`, `RabbitOutbox`, `RabbitWithManualIdempotency`, `RabbitWithoutIdempotency`, `learning` | `SqlAtomic` | The transport to use. The values are not case-sensitive. |
+| `-c`, `--connection-string` | A connection string | `NSB_SQLSERVER_CONNECTION` | The SQL Server connection string. The `SqlAtomic`, `RabbitOutbox` and `RabbitWithManualIdempotency` transports must have a connection string. |
+| `-r`, `--rabbitmq-connection-string` | A connection string | `NSB_RABBITMQ_CONNECTION`, else `host=localhost;username=guest;password=guest` | The RabbitMQ connection string. Only the `RabbitOutbox`, `RabbitWithManualIdempotency` and `RabbitWithoutIdempotency` transports use it. |
 | `-m`, `--message` | `small`, `medium`, `large` | `small` | The message size to send. |
 | `-d`, `--duration` | A number of seconds, 1 or more | `30` | The duration of the benchmark. |
 | `-p`, `--parallelism` | A number, 1 or more | `1` | The maximum number of messages to process at the same time. |
@@ -179,7 +182,7 @@ At the end, the application shows these items:
 - The duration.
 - The number of messages processed each second.
 
-For the `RabbitWithoutOutbox` transport, the application also shows the number of duplicate messages that it skipped.
+For the `RabbitWithManualIdempotency` transport, the application also shows the number of duplicate messages that it skipped.
 
 If the endpoint removed messages from a previous run, the application shows the number of these messages.
 

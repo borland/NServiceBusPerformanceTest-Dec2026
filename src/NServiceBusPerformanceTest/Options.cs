@@ -10,7 +10,11 @@ public enum TransportKind
 
     // RabbitMQ transport in ReceiveOnly mode, without the outbox. The app does its own idempotency check against a
     // SQL Server table (see IdempotencyBehavior).
-    RabbitWithoutOutbox,
+    RabbitWithManualIdempotency,
+
+    // RabbitMQ transport in ReceiveOnly mode, with no outbox and no idempotency check: each message goes straight to
+    // its handler. A redelivered message would be handled again. No SQL Server needed.
+    RabbitWithoutIdempotency,
 
     // File-based learning transport. No server needed.
     Learning,
@@ -39,19 +43,19 @@ public sealed record Options(
     public bool NeedsSqlServer => RequiresSqlServer(Transport);
 
     static bool RequiresSqlServer(TransportKind transport) =>
-        transport is TransportKind.SqlAtomic or TransportKind.RabbitOutbox or TransportKind.RabbitWithoutOutbox;
+        transport is TransportKind.SqlAtomic or TransportKind.RabbitOutbox or TransportKind.RabbitWithManualIdempotency;
 
     public const string Usage = $"""
         Usage: NServiceBusPerformanceTest [options]
 
-          -t, --transport <SqlAtomic|RabbitOutbox|RabbitWithoutOutbox|learning>
+          -t, --transport <SqlAtomic|RabbitOutbox|RabbitWithManualIdempotency|RabbitWithoutIdempotency|learning>
                                                  Transport to use (default: SqlAtomic)
           -c, --connection-string <value>        SQL Server connection string, for SqlAtomic, RabbitOutbox
-                                                 and RabbitWithoutOutbox
+                                                 and RabbitWithManualIdempotency
                                                  (default: ${ConnectionStringEnvironmentVariable} environment variable)
           -r, --rabbitmq-connection-string <value>
-                                                 RabbitMQ connection string, for RabbitOutbox and
-                                                 RabbitWithoutOutbox
+                                                 RabbitMQ connection string, for RabbitOutbox,
+                                                 RabbitWithManualIdempotency and RabbitWithoutIdempotency
                                                  (default: ${RabbitMqConnectionStringEnvironmentVariable} environment variable,
                                                  else {DefaultRabbitMqConnectionString})
           -m, --message <small|medium|large>     Message size to send (default: small)
@@ -90,10 +94,11 @@ public sealed record Options(
                     {
                         "sqlatomic" => TransportKind.SqlAtomic,
                         "rabbitoutbox" => TransportKind.RabbitOutbox,
-                        "rabbitwithoutoutbox" => TransportKind.RabbitWithoutOutbox,
+                        "rabbitwithmanualidempotency" => TransportKind.RabbitWithManualIdempotency,
+                        "rabbitwithoutidempotency" => TransportKind.RabbitWithoutIdempotency,
                         "learning" => TransportKind.Learning,
                         _ => throw new ArgumentException(
-                            $"Unknown transport '{args[i]}'. Expected SqlAtomic, RabbitOutbox, RabbitWithoutOutbox or learning."),
+                            $"Unknown transport '{args[i]}'. Expected SqlAtomic, RabbitOutbox, RabbitWithManualIdempotency, RabbitWithoutIdempotency or learning."),
                     };
                     break;
                 case "-c" or "--connection-string":

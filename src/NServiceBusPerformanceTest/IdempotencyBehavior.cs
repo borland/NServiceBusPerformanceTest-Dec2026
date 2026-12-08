@@ -3,7 +3,7 @@ using NServiceBus.Pipeline;
 
 namespace NServiceBusPerformanceTest;
 
-// Hand-rolled idempotency for the RabbitWithoutOutbox mode, which has neither the outbox nor an atomic
+// Hand-rolled idempotency for the RabbitWithManualIdempotency mode, which has neither the outbox nor an atomic
 // send-with-receive. Before a message reaches its handler, its message ID is inserted into a SQL Server table:
 // if the ID is new it's recorded and the message is processed; if it's already there the message is a duplicate
 // and is dropped without calling the handler.
