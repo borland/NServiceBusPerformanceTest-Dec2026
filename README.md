@@ -71,6 +71,8 @@ The `SqlAtomic` transport keeps the messages in tables in a SQL Server database.
 
 When the application starts, it connects to the `master` database. If the database in the connection string does not exist, the application creates it.
 
+Before each run, the application deletes all rows in all tables in the database. Thus each run starts with empty tables. Use a database that only this application uses.
+
 Then the endpoint creates its tables in the database. If the tables exist, the endpoint uses them.
 
 The SQL Server login must have permission to create databases and tables.

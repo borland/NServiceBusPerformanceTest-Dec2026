@@ -40,6 +40,8 @@ using var host = builder.Build();
 if (options.NeedsSqlServer)
 {
     await SqlServerDatabase.EnsureExists(options.ConnectionString!);
+    var truncated = await SqlServerDatabase.TruncateAllTables(options.ConnectionString!);
+    Console.WriteLine($"Emptied {truncated} table(s) in the SQL Server database");
 }
 
 if (idempotency is not null)
